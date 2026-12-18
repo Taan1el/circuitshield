@@ -1,6 +1,16 @@
 node_modules
+**/node_modules
 dist
+**/dist
 coverage
+**/coverage
 *.log
 .git
+.github
 .DS_Store
+.env
+.env.*
+**/.env
+**/.env.*
+*.tsbuildinfo
+docs

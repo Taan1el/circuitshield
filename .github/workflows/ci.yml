@@ -53,6 +53,9 @@ jobs:
           done
           test "$ok" = "1"
           grep -qi '<div id="root"' index.html
+          curl -fsS http://127.0.0.1:4004/livez | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:4004/readyz | grep -q '"status":"ready"'
+          curl -fsSI http://127.0.0.1:4004/ | grep -qi '^content-security-policy:'
           healthy=0
           for p in /health /api/health /healthz; do
             if curl -fsS http://127.0.0.1:4004$p > /dev/null; then echo "health ok at $p"; healthy=1; break; fi
