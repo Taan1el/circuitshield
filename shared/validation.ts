@@ -119,3 +119,59 @@ export function validateBurstRequest(
 
   return { value };
 }
+
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** A circuit or service id: letters, digits, dot, dash and underscore, up to 64 characters. */
+export function validateId(value: unknown): ValidationOutcome<string> {
+  if (typeof value !== 'string' || !ID_PATTERN.test(value)) {
+    return { error: 'The id in the path must be 1 to 64 letters, digits, dots, dashes or underscores.' };
+  }
+  return { value };
+}
+
+/** Refuses a body with fields the route does not take, so a typo is reported instead of ignored. */
+export function rejectUnknownKeys(body: unknown, allowed: readonly string[]): { error: string } | null {
+  if (body === undefined || body === null) return null;
+  if (typeof body !== 'object' || Array.isArray(body)) return { error: 'Request body must be a JSON object' };
+  const unknown = Object.keys(body).filter((key) => !allowed.includes(key));
+  if (unknown.length === 0) return null;
+  return { error: `Unknown ${unknown.length === 1 ? 'field' : 'fields'} ${unknown.map((key) => `'${key.slice(0, 40)}'`).join(', ')}. This route takes ${allowed.length === 0 ? 'no fields' : allowed.map((key) => `'${key}'`).join(', ')}.` };
+}
+
+const PAYLOAD_LIMITS = { depth: 4, keys: 50, items: 50, text: 1000 };
+
+function payloadProblem(value: unknown, depth: number): string | null {
+  if (value === null || typeof value === 'boolean' || isFiniteNumber(value)) return null;
+  if (typeof value === 'string') return value.length > PAYLOAD_LIMITS.text ? `a text longer than ${PAYLOAD_LIMITS.text} characters` : null;
+  if (depth > PAYLOAD_LIMITS.depth) return `nesting deeper than ${PAYLOAD_LIMITS.depth} levels`;
+  if (Array.isArray(value)) {
+    if (value.length > PAYLOAD_LIMITS.items) return `a list of more than ${PAYLOAD_LIMITS.items} items`;
+    for (const item of value) {
+      const problem = payloadProblem(item, depth + 1);
+      if (problem) return problem;
+    }
+    return null;
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > PAYLOAD_LIMITS.keys) return `an object with more than ${PAYLOAD_LIMITS.keys} fields`;
+    for (const [, item] of entries) {
+      const problem = payloadProblem(item, depth + 1);
+      if (problem) return problem;
+    }
+    return null;
+  }
+  return 'a value that is not JSON';
+}
+
+/** The body of an execute call: an optional `payload` of plain JSON with bounded size and depth. */
+export function validateExecuteBody(body: unknown): ValidationOutcome<{ payload?: unknown }> {
+  const unknown = rejectUnknownKeys(body, ['payload']);
+  if (unknown) return unknown;
+  const payload = (body as { payload?: unknown } | undefined | null)?.payload;
+  if (payload === undefined) return { value: {} };
+  const problem = payloadProblem(payload, 1);
+  if (problem) return { error: `Field 'payload' has ${problem}.` };
+  return { value: { payload } };
+}

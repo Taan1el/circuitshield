@@ -1,172 +1,164 @@
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { CircuitService } from '../../../shared/circuit.service.js';
-import { validateBurstRequest, validateChaosPatch, validateCircuitConfigPatch } from '../../../shared/validation.js';
-
-// Generic message returned for anything unexpected, so a stack trace or
-// internal detail never reaches the client. The real error is still logged
-// server-side for debugging.
-const INTERNAL_ERROR_MESSAGE = 'Internal server error';
+import type { CircuitBreakerInfo } from '../../../shared/types.js';
+import {
+  rejectUnknownKeys,
+  validateBurstRequest,
+  validateChaosPatch,
+  validateCircuitConfigPatch,
+  validateExecuteBody,
+  validateId,
+} from '../../../shared/validation.js';
+import { configEtag, ifMatchSatisfied } from '../etag.js';
+import { sendProblem } from '../problem.js';
 
 function paramId(req: Request): string {
   const raw = req.params.id;
   return Array.isArray(raw) ? raw[0] : String(raw);
 }
 
-function logUnexpectedError(context: string, err: unknown): void {
-  console.error(`[CircuitShield] Unexpected error in ${context}:`, err);
+/** Passes anything a handler throws or rejects with to the one error handler, which logs it and sends a generic 500. */
+function guarded(handler: (req: Request, res: Response) => Promise<void> | void): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve()
+      .then(() => handler(req, res))
+      .catch(next);
+  };
 }
 
 export class CircuitController {
   constructor(private circuitService: CircuitService) {}
 
-  public getStats = async (_req: Request, res: Response) => {
-    try {
-      const stats = this.circuitService.getGlobalStats();
-      res.json({ success: true, data: stats });
-    } catch (err) {
-      logUnexpectedError('getStats', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+  /** The id in the path must look like an id, and a circuit with it must exist. Answers the request itself when not. */
+  private circuitFor(req: Request, res: Response): CircuitBreakerInfo | null {
+    const id = validateId(paramId(req));
+    if ('error' in id) {
+      sendProblem(req, res, 400, id.error);
+      return null;
     }
-  };
-
-  public getAllCircuits = async (_req: Request, res: Response) => {
-    try {
-      const circuits = this.circuitService.getAllCircuits();
-      res.json({ success: true, data: circuits });
-    } catch (err) {
-      logUnexpectedError('getAllCircuits', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+    const circuit = this.circuitService.getCircuit(id.value);
+    if (!circuit) {
+      sendProblem(req, res, 404, `Circuit '${id.value}' not found`);
+      return null;
     }
-  };
+    return circuit;
+  }
 
-  public getCircuit = async (req: Request, res: Response) => {
-    try {
-      const circuitId = paramId(req);
-      const circuit = this.circuitService.getCircuit(circuitId);
-      if (!circuit) {
-        res.status(404).json({ success: false, error: `Circuit '${circuitId}' not found` });
-        return;
-      }
-      res.json({ success: true, data: circuit });
-    } catch (err) {
-      logUnexpectedError('getCircuit', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+  /** Same for routes that take no body at all. */
+  private emptyBody(req: Request, res: Response): boolean {
+    const unknown = rejectUnknownKeys(req.body, []);
+    if (unknown) {
+      sendProblem(req, res, 400, unknown.error);
+      return false;
     }
-  };
+    return true;
+  }
 
-  public executeCall = async (req: Request, res: Response) => {
-    try {
-      const circuitId = paramId(req);
-      if (!this.circuitService.getCircuit(circuitId)) {
-        res.status(404).json({ success: false, error: `Circuit '${circuitId}' not found` });
-        return;
-      }
-      const result = await this.circuitService.executeCall(circuitId, req.body?.payload);
-      res.json({ success: true, data: result });
-    } catch (err) {
-      logUnexpectedError('executeCall', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+  public getStats = guarded((_req, res) => {
+    res.json({ success: true, data: this.circuitService.getGlobalStats() });
+  });
+
+  public getAllCircuits = guarded((_req, res) => {
+    res.json({ success: true, data: this.circuitService.getAllCircuits() });
+  });
+
+  public getCircuit = guarded((req, res) => {
+    const circuit = this.circuitFor(req, res);
+    if (!circuit) return;
+    res.json({ success: true, data: circuit });
+  });
+
+  public getConfig = guarded((req, res) => {
+    const circuit = this.circuitFor(req, res);
+    if (!circuit) return;
+    res.setHeader('ETag', configEtag(circuit.config));
+    res.json({ success: true, data: circuit.config });
+  });
+
+  public executeCall = guarded(async (req, res) => {
+    const circuit = this.circuitFor(req, res);
+    if (!circuit) return;
+    const validated = validateExecuteBody(req.body);
+    if ('error' in validated) {
+      sendProblem(req, res, 400, validated.error);
+      return;
     }
-  };
+    const result = await this.circuitService.executeCall(circuit.id, validated.value.payload);
+    res.json({ success: true, data: result });
+  });
 
-  public resetCircuit = async (req: Request, res: Response) => {
-    try {
-      const circuitId = paramId(req);
-      if (!this.circuitService.getCircuit(circuitId)) {
-        res.status(404).json({ success: false, error: `Circuit '${circuitId}' not found` });
-        return;
-      }
-      this.circuitService.forceReset(circuitId);
-      const circuit = this.circuitService.getCircuit(circuitId);
-      res.json({ success: true, data: circuit, message: `Circuit '${circuitId}' reset to CLOSED` });
-    } catch (err) {
-      logUnexpectedError('resetCircuit', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+  public resetCircuit = guarded((req, res) => {
+    const circuit = this.circuitFor(req, res);
+    if (!circuit || !this.emptyBody(req, res)) return;
+    this.circuitService.forceReset(circuit.id);
+    res.json({ success: true, data: this.circuitService.getCircuit(circuit.id), message: `Circuit '${circuit.id}' reset to CLOSED` });
+  });
+
+  public tripCircuit = guarded((req, res) => {
+    const circuit = this.circuitFor(req, res);
+    if (!circuit || !this.emptyBody(req, res)) return;
+    this.circuitService.forceTrip(circuit.id);
+    res.json({ success: true, data: this.circuitService.getCircuit(circuit.id), message: `Circuit '${circuit.id}' tripped to OPEN` });
+  });
+
+  public updateConfig = guarded((req, res) => {
+    const circuit = this.circuitFor(req, res);
+    if (!circuit) return;
+    const current = configEtag(circuit.config);
+    // If-Match is optional. When a caller sends the settings it read, an edit made in between is not overwritten.
+    if (!ifMatchSatisfied(req.get('if-match'), current)) {
+      res.setHeader('ETag', current);
+      sendProblem(req, res, 412, 'The settings changed since you read them. Read them again and repeat your change.');
+      return;
     }
-  };
-
-  public tripCircuit = async (req: Request, res: Response) => {
-    try {
-      const circuitId = paramId(req);
-      if (!this.circuitService.getCircuit(circuitId)) {
-        res.status(404).json({ success: false, error: `Circuit '${circuitId}' not found` });
-        return;
-      }
-      this.circuitService.forceTrip(circuitId);
-      const circuit = this.circuitService.getCircuit(circuitId);
-      res.json({ success: true, data: circuit, message: `Circuit '${circuitId}' tripped to OPEN` });
-    } catch (err) {
-      logUnexpectedError('tripCircuit', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+    const unknown = rejectUnknownKeys(req.body, ['failureRateThresholdPercent', 'slowCallRateThresholdPercent', 'slowCallDurationThresholdMs', 'minCallsThreshold', 'slidingWindowSize', 'resetTimeoutMs', 'halfOpenTrialCalls', 'bulkheadMaxConcurrent', 'bulkheadMaxWaitMs']);
+    const validated = unknown ?? validateCircuitConfigPatch(req.body, circuit.config);
+    if ('error' in validated) {
+      sendProblem(req, res, 400, validated.error);
+      return;
     }
-  };
+    this.circuitService.updateCircuitConfig(circuit.id, validated.value);
+    const updated = this.circuitService.getCircuit(circuit.id);
+    if (updated) res.setHeader('ETag', configEtag(updated.config));
+    res.json({ success: true, data: updated });
+  });
 
-  public updateConfig = async (req: Request, res: Response) => {
-    try {
-      const circuitId = paramId(req);
-      const circuit = this.circuitService.getCircuit(circuitId);
-      if (!circuit) {
-        res.status(404).json({ success: false, error: `Circuit '${circuitId}' not found` });
-        return;
-      }
-      const validated = validateCircuitConfigPatch(req.body, circuit.config);
-      if ('error' in validated) {
-        res.status(400).json({ success: false, error: validated.error });
-        return;
-      }
-      this.circuitService.updateCircuitConfig(circuitId, validated.value);
-      const updated = this.circuitService.getCircuit(circuitId);
-      res.json({ success: true, data: updated });
-    } catch (err) {
-      logUnexpectedError('updateConfig', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+  public updateChaos = guarded((req, res) => {
+    const id = validateId(paramId(req));
+    if ('error' in id) {
+      sendProblem(req, res, 400, id.error);
+      return;
     }
-  };
-
-  public updateChaos = async (req: Request, res: Response) => {
-    try {
-      const serviceId = paramId(req);
-      const validated = validateChaosPatch(req.body);
-      if ('error' in validated) {
-        res.status(400).json({ success: false, error: validated.error });
-        return;
-      }
-      const updated = this.circuitService.updateDownstreamChaos(
-        serviceId,
-        validated.value.latencyMs,
-        validated.value.errorRatePercent
-      );
-      res.json({ success: true, data: updated });
-    } catch (err) {
-      logUnexpectedError('updateChaos', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+    // Only a service the gateway runs can be changed, so ids made up by a caller cannot pile up in memory.
+    if (!this.circuitService.getCircuit(id.value)) {
+      sendProblem(req, res, 404, `Service '${id.value}' not found`);
+      return;
     }
-  };
-
-  public runBurst = async (req: Request, res: Response) => {
-    try {
-      const circuitId = paramId(req);
-      if (!this.circuitService.getCircuit(circuitId)) {
-        res.status(404).json({ success: false, error: `Circuit '${circuitId}' not found` });
-        return;
-      }
-      const validated = validateBurstRequest(req.body);
-      if ('error' in validated) {
-        res.status(400).json({ success: false, error: validated.error });
-        return;
-      }
-
-      const result = await this.circuitService.runBurstTest({
-        circuitId,
-        concurrency: validated.value.concurrency,
-        simulatedLatencyMs: validated.value.latencyMs,
-        simulatedErrorRatePercent: validated.value.errorRatePercent,
-      });
-
-      res.json({ success: true, data: result });
-    } catch (err) {
-      logUnexpectedError('runBurst', err);
-      res.status(500).json({ success: false, error: INTERNAL_ERROR_MESSAGE });
+    const unknown = rejectUnknownKeys(req.body, ['latencyMs', 'errorRatePercent']);
+    const validated = unknown ?? validateChaosPatch(req.body);
+    if ('error' in validated) {
+      sendProblem(req, res, 400, validated.error);
+      return;
     }
-  };
+    const updated = this.circuitService.updateDownstreamChaos(id.value, validated.value.latencyMs, validated.value.errorRatePercent);
+    res.json({ success: true, data: updated });
+  });
+
+  public runBurst = guarded(async (req, res) => {
+    const circuit = this.circuitFor(req, res);
+    if (!circuit) return;
+    const unknown = rejectUnknownKeys(req.body, ['concurrency', 'latencyMs', 'errorRatePercent']);
+    const validated = unknown ?? validateBurstRequest(req.body);
+    if ('error' in validated) {
+      sendProblem(req, res, 400, validated.error);
+      return;
+    }
+    const result = await this.circuitService.runBurstTest({
+      circuitId: circuit.id,
+      concurrency: validated.value.concurrency,
+      simulatedLatencyMs: validated.value.latencyMs,
+      simulatedErrorRatePercent: validated.value.errorRatePercent,
+    });
+    res.json({ success: true, data: result });
+  });
 }
