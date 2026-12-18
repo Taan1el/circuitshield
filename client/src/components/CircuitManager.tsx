@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { SETTING_META } from '../../../shared/breaker-settings.js';
 import { formatDuration } from '../../../shared/replay-summary.js';
@@ -27,16 +27,28 @@ const CircuitDialog: React.FC<CircuitDialogProps> = ({ existing, taken, onClose 
   const [config, setConfig] = useState<Record<string, number>>(() => ({ ...(existing?.config ?? newCircuitConfig()) }));
   const [valid, setValid] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [nameError, setNameError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const summaryRef = useRef<HTMLDivElement>(null);
+  const hasProblem = Boolean(nameError || saveError);
+  const [failedSaves, setFailedSaves] = useState(0);
+
+  // A failed save moves focus to the summary, which links to the field that needs fixing.
+  useEffect(() => {
+    if (hasProblem) summaryRef.current?.focus();
+  }, [failedSaves, hasProblem]);
 
   const save = async () => {
     const trimmed = name.trim();
     if (!trimmed) {
-      setError('Give the circuit a name.');
+      setSaveError('');
+      setFailedSaves((count) => count + 1);
+      setNameError('Enter a name for the circuit, for example Checkout API.');
       return;
     }
     setBusy(true);
-    setError('');
+    setNameError('');
+    setSaveError('');
     try {
       await upsertCircuit({
         id: existing?.id ?? circuitIdFor(trimmed, taken),
@@ -46,7 +58,8 @@ const CircuitDialog: React.FC<CircuitDialogProps> = ({ existing, taken, onClose 
       });
       onClose();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The circuit could not be saved.');
+      setFailedSaves((count) => count + 1);
+      setSaveError(reason instanceof Error ? reason.message : 'The circuit could not be saved. Try again.');
     } finally {
       setBusy(false);
     }
@@ -67,10 +80,32 @@ const CircuitDialog: React.FC<CircuitDialogProps> = ({ existing, taken, onClose 
         </>
       }
     >
+      {hasProblem && (
+        <div ref={summaryRef} className="problem-box" role="alert" tabIndex={-1} aria-labelledby="circuit-problem-title">
+          <h3 id="circuit-problem-title" className="panel-heading">There is a problem</h3>
+          <ul className="problem-list">
+            {nameError && (
+              <li><a href="#circuit-name" onClick={(event) => { event.preventDefault(); nameRef.current?.focus(); }}>{nameError}</a></li>
+            )}
+            {saveError && <li>{saveError}</li>}
+          </ul>
+        </div>
+      )}
       <div className="dialog-grid">
         <div className="field">
           <label className="field-label" htmlFor="circuit-name">Name</label>
-          <input id="circuit-name" ref={nameRef} className="number-input" type="text" maxLength={60} value={name} onChange={(event) => setName(event.target.value)} />
+          <input
+            id="circuit-name"
+            ref={nameRef}
+            className="number-input"
+            type="text"
+            maxLength={60}
+            value={name}
+            aria-invalid={nameError ? true : undefined}
+            aria-describedby={nameError ? 'circuit-name-problem' : undefined}
+            onChange={(event) => { setName(event.target.value); if (event.target.value.trim()) setNameError(''); }}
+          />
+          <span id="circuit-name-problem" className="field-problem">{nameError}</span>
         </div>
         <div className="field">
           <label className="field-label" htmlFor="circuit-target">Service it protects</label>
@@ -78,7 +113,6 @@ const CircuitDialog: React.FC<CircuitDialogProps> = ({ existing, taken, onClose 
         </div>
       </div>
       <SettingsFields idPrefix="circuit" fields={CIRCUIT_FIELDS} values={config} onValid={setConfig} onStatus={setValid} />
-      {error && <p className="inline-error" role="alert">{error}</p>}
     </Dialog>
   );
 };
@@ -93,14 +127,28 @@ export const CircuitManager: React.FC<CircuitManagerProps> = ({ circuits }) => {
   const [removing, setRemoving] = useState<CircuitSpec | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  /** Where focus goes after a removal: the id of the next item's Remove button, or the heading when the list is empty. */
+  const [focusAfter, setFocusAfter] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (focusAfter === null) return;
+    const button = Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-remove-id]') ?? []).find((element) => element.dataset.removeId === focusAfter);
+    (button ?? headingRef.current)?.focus();
+    setFocusAfter(null);
+  }, [focusAfter, circuits]);
 
   const remove = async () => {
     if (!removing) return;
+    const index = circuits.findIndex((circuit) => circuit.id === removing.id);
+    const neighbour = circuits[index + 1] ?? circuits[index - 1];
     setBusy(true);
     setError('');
     try {
       await removeCircuit(removing.id);
       setRemoving(null);
+      setFocusAfter(neighbour?.id ?? '');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The circuit could not be removed.');
       setRemoving(null);
@@ -112,7 +160,7 @@ export const CircuitManager: React.FC<CircuitManagerProps> = ({ circuits }) => {
   return (
     <section className="circuit-manager" aria-labelledby="manager-heading">
       <div className="manager-head">
-        <h3 id="manager-heading" className="panel-heading">Your circuits</h3>
+        <h3 id="manager-heading" className="panel-heading" ref={headingRef} tabIndex={-1}>Your circuits</h3>
         <button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>
           <Plus size={16} strokeWidth={1.75} aria-hidden="true" />
           Add circuit
@@ -123,7 +171,7 @@ export const CircuitManager: React.FC<CircuitManagerProps> = ({ circuits }) => {
           No circuits yet. Add one here, or save thresholds from the tuning section as a circuit.
         </p>
       ) : (
-        <ul className="manager-list">
+        <ul className="manager-list" ref={listRef}>
           {circuits.map((circuit) => (
             <li key={circuit.id} className="manager-item">
               <div className="manager-text">
@@ -137,7 +185,7 @@ export const CircuitManager: React.FC<CircuitManagerProps> = ({ circuits }) => {
                   <Pencil size={16} strokeWidth={1.75} aria-hidden="true" />
                   Edit
                 </button>
-                <button type="button" className="btn btn-secondary" onClick={() => setRemoving(circuit)} aria-label={`Remove ${circuit.name}`}>
+                <button type="button" className="btn btn-secondary" onClick={() => setRemoving(circuit)} aria-label={`Remove ${circuit.name}`} data-remove-id={circuit.id}>
                   <Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />
                   Remove
                 </button>

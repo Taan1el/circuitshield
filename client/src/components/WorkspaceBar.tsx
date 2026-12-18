@@ -136,6 +136,16 @@ export const WorkspaceBar: React.FC = () => {
   const [error, setError] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
   const [flash, setFlash] = useState('');
+  const sourceRef = useRef<HTMLSelectElement>(null);
+  const [refocusSource, setRefocusSource] = useState(false);
+
+  // Clearing removes the Clear button that was pressed, so focus goes to the data source control.
+  useEffect(() => {
+    if (refocusSource && !busy) {
+      sourceRef.current?.focus();
+      setRefocusSource(false);
+    }
+  }, [refocusSource, busy]);
 
   useEffect(() => {
     initializeWorkspace().catch((reason: unknown) => {
@@ -175,6 +185,7 @@ export const WorkspaceBar: React.FC = () => {
             <label className="field-label" htmlFor="workspace-data-source">Data source</label>
             <select
               id="workspace-data-source"
+              ref={sourceRef}
               value={state.mode}
               disabled={busy}
               onChange={(event) => void run(() => chooseWorkspaceMode(event.target.value as WorkspaceMode))}
@@ -212,6 +223,12 @@ export const WorkspaceBar: React.FC = () => {
               <button type="button" className="link-btn" disabled={busy} onClick={() => void exportWorkspace()}>Export a backup file</button>
             </p>
           )}
+          {inWorkspace && state.persistence === 'granted' && (
+            <p className="workspace-note">This browser has agreed to keep your workspace when it runs low on space.</p>
+          )}
+          {inWorkspace && state.persistence === 'denied' && (
+            <p className="workspace-note">This browser may remove your workspace when it runs low on space. Export a backup to keep a copy.</p>
+          )}
           {state.notice && (
             <p className="workspace-note">
               {state.notice}{' '}
@@ -241,6 +258,7 @@ export const WorkspaceBar: React.FC = () => {
               setLoadFailed(false);
               setError('');
               setClearing(false);
+              setRefocusSource(true);
               setFlash('Workspace cleared.');
             });
           }}

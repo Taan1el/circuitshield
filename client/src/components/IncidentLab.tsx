@@ -108,6 +108,16 @@ export const IncidentLab: React.FC<IncidentLabProps> = ({ persisted }) => {
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState('');
   const [flash, setFlash] = useState('');
+  const compareRef = useRef<HTMLButtonElement>(null);
+  const [focusCompare, setFocusCompare] = useState(false);
+
+  // Removing set B removes the button that was pressed, so focus goes to the button that brings a second set back.
+  useEffect(() => {
+    if (focusCompare && !tuning.b) {
+      compareRef.current?.focus();
+      setFocusCompare(false);
+    }
+  }, [focusCompare, tuning.b]);
 
   const options = useMemo(
     () => [
@@ -213,7 +223,7 @@ export const IncidentLab: React.FC<IncidentLabProps> = ({ persisted }) => {
               heading="Set B"
               set={tuning.b}
               onChange={(set) => change((current) => ({ ...current, b: set }))}
-              onRemove={() => change((current) => ({ ...current, b: null }))}
+              onRemove={() => { setFocusCompare(true); change((current) => ({ ...current, b: null })); }}
             />
           ) : (
             <div className="set-panel set-panel-empty">
@@ -222,6 +232,7 @@ export const IncidentLab: React.FC<IncidentLabProps> = ({ persisted }) => {
                 Add a second set of thresholds and replay both on the same timeline. The differences are written out beside the results.
               </p>
               <button
+                ref={compareRef}
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => change((current) => ({ ...current, b: { label: 'Candidate', settings: { ...current.a.settings } } }))}

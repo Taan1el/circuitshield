@@ -222,7 +222,7 @@ describe('circuit manager', () => {
 
     // A name is required.
     await user.click(within(dialog).getByRole('button', { name: 'Add circuit' }));
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Give the circuit a name.');
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Enter a name for the circuit, for example Checkout API.');
 
     await user.type(within(dialog).getByLabelText('Name'), 'Billing API');
     await user.clear(within(dialog).getByLabelText('Service it protects'));
