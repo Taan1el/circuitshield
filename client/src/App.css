@@ -1010,6 +1010,15 @@ section > .section-description {
   overflow-wrap: anywhere;
 }
 
+.problem-list a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 /* Tune against an incident */
 .lab {
   background-color: var(--surface);
