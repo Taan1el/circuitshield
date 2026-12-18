@@ -4,11 +4,13 @@ import {
   INCIDENT_KEY,
   loadMode,
   loadWorkspace,
+  requestPersistence,
   saveMode,
   saveWorkspace,
   SavedWorkspaceError,
   subscribeToOtherTabs,
   WorkspaceConflictError,
+  type PersistenceStatus,
   type WorkspaceMode,
 } from './workspace.js';
 import type { IncidentFormat, ParsedIncident } from './incidentFile.js';
@@ -55,6 +57,8 @@ export interface WorkspaceState {
   sampleTuning: Tuning;
   /** Set when another tab saved and this tab picked up the change. */
   notice: string;
+  /** What the browser answered when asked to keep the data. 'unknown' until the first save. */
+  persistence: PersistenceStatus | 'unknown';
 }
 
 let state: WorkspaceState = {
@@ -66,7 +70,9 @@ let state: WorkspaceState = {
   unbacked: false,
   sampleTuning: defaultTuning(),
   notice: '',
+  persistence: 'unknown',
 };
+let persistenceAsked = false;
 let revision = 0;
 let incidentRevision = 0;
 let ready: Promise<void> | undefined;
@@ -187,6 +193,13 @@ async function conflictFallback(error: unknown): Promise<never> {
   throw error;
 }
 
+/** After the first successful save, asks the browser once to keep the data. The answer is shown with the workspace status. */
+function askToKeepData(): void {
+  if (persistenceAsked) return;
+  persistenceAsked = true;
+  void requestPersistence().then((persistence) => publish({ persistence }));
+}
+
 async function persist(data: WorkspaceData, backup: WorkspaceData | null, mode?: WorkspaceMode): Promise<void> {
   const stored: StoredWorkspace = { version: 1, data, backup };
   try {
@@ -194,6 +207,7 @@ async function persist(data: WorkspaceData, backup: WorkspaceData | null, mode?:
   } catch (error) {
     return conflictFallback(error);
   }
+  askToKeepData();
   publish({ data, backup, ...(mode ? { mode } : {}) });
 }
 
@@ -237,6 +251,7 @@ export function replaceWorkspaceData(data: WorkspaceData): Promise<void> {
     await initializeWorkspace().catch(() => undefined);
     revision = await saveWorkspace({ version: 1, data, backup: data } satisfies StoredWorkspace, { mode: 'workspace' });
     ready = Promise.resolve();
+    askToKeepData();
     publish({ ready: true, mode: 'workspace', data, backup: data, notice: '' });
   });
 }
@@ -256,6 +271,7 @@ export function replaceIncident(parsed: ParsedIncident): Promise<void> {
     };
     incidentRevision = await saveWorkspace(incident, { key: INCIDENT_KEY, mode: 'workspace' });
     ready = Promise.resolve();
+    askToKeepData();
     publish({ ready: true, mode: 'workspace', incident, notice: '' });
     const current = state.data ?? emptyWorkspaceData();
     await persist({ ...current, tuning: { ...current.tuning, timeline: 'workspace' } }, state.backup, 'workspace');

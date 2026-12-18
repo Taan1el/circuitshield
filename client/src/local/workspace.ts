@@ -12,6 +12,29 @@ const CHANNEL_NAME = 'circuitshield-workspace';
 /** The saved workspace exists but cannot be used, as opposed to browser storage failing to open. */
 export class SavedWorkspaceError extends Error {}
 
+/**
+ * A write to browser storage failed, most often because the quota is used up.
+ * The message says what to do. What is on screen and what was saved before are untouched.
+ */
+export class StorageWriteError extends Error {
+  constructor(message: string, public cause?: unknown) {
+    super(message);
+  }
+}
+
+const SAVE_ADVICE = 'Export a backup of your workspace, free some space in the browser, then try again. What you see here is unchanged.';
+
+/** Turns any failed write into a message a person can act on. A full quota gets its own wording. */
+export function writeFailure(error: unknown): StorageWriteError {
+  if (error instanceof StorageWriteError) return error;
+  const name = error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException) ? (error as { name: string }).name : '';
+  const full = name === 'QuotaExceededError' || /quota/i.test(error instanceof Error ? error.message : '');
+  return new StorageWriteError(
+    full ? `This browser has no space left to save your workspace. ${SAVE_ADVICE}` : `The browser could not save this change. ${SAVE_ADVICE}`,
+    error
+  );
+}
+
 /** The workspace was saved by another tab after this tab read it, so this write was refused. */
 export class WorkspaceConflictError extends Error {}
 
@@ -112,13 +135,13 @@ async function writeMode(mode: WorkspaceMode): Promise<void> {
     const transaction = database.transaction(STORE_NAME, 'readwrite');
     let request: IDBRequest | undefined;
     transaction.oncomplete = () => resolve();
-    transaction.onabort = () => reject(storageError(transaction, request, 'Browser storage write failed.'));
-    transaction.onerror = () => reject(storageError(transaction, request, 'Browser storage write failed.'));
+    transaction.onabort = () => reject(writeFailure(storageError(transaction, request, 'Browser storage write failed.')));
+    transaction.onerror = () => reject(writeFailure(storageError(transaction, request, 'Browser storage write failed.')));
     try {
       request = transaction.objectStore(STORE_NAME).put(mode, MODE_KEY);
     } catch (error: unknown) {
       transaction.abort();
-      reject(error);
+      reject(writeFailure(error));
     }
   });
 }
@@ -145,9 +168,9 @@ async function writeWorkspaceRecord<T>(data: T | null, options: WriteOptions): P
     transaction.onabort = () => {
       reject(conflict
         ? new WorkspaceConflictError('The workspace was changed in another tab, so this change was not saved. The latest saved version is shown.')
-        : storageError(transaction, request, 'Browser storage write failed.'));
+        : writeFailure(storageError(transaction, request, 'Browser storage write failed.')));
     };
-    transaction.onerror = () => reject(storageError(transaction, request, 'Browser storage write failed.'));
+    transaction.onerror = () => reject(writeFailure(storageError(transaction, request, 'Browser storage write failed.')));
     try {
       request = store.get(key);
       const read = request;
@@ -166,7 +189,7 @@ async function writeWorkspaceRecord<T>(data: T | null, options: WriteOptions): P
       };
     } catch (error: unknown) {
       transaction.abort();
-      reject(error);
+      reject(writeFailure(error));
     }
   });
 }
@@ -243,4 +266,22 @@ export function loadMode(): Promise<WorkspaceMode> {
 
 export function saveMode(mode: WorkspaceMode): Promise<void> {
   return serialize(() => writeMode(mode));
+}
+
+export type PersistenceStatus = 'granted' | 'denied' | 'unsupported';
+
+/**
+ * Asks the browser to keep this site's data when space runs low. Call it after
+ * the first save. Returns what the browser answered, or 'unsupported' where it
+ * cannot be asked. It never throws.
+ */
+export async function requestPersistence(): Promise<PersistenceStatus> {
+  try {
+    const manager = typeof navigator === 'undefined' ? undefined : navigator.storage;
+    if (!manager || typeof manager.persist !== 'function') return 'unsupported';
+    if (typeof manager.persisted === 'function' && await manager.persisted()) return 'granted';
+    return (await manager.persist()) ? 'granted' : 'denied';
+  } catch {
+    return 'unsupported';
+  }
 }
