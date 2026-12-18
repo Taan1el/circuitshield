@@ -85,6 +85,9 @@ recorded incident and tune the breaker against it. Nothing needs a server, an ac
 - Settings and circuits are saved as you change them, and a reminder offers a backup file when the workspace
   differs from the last one you exported. Importing a workspace or a timeline over a saved one asks first and says
   what it replaces. **Clear workspace** removes everything, including when the saved data cannot be read.
+  After the first save the page asks the browser once to keep the workspace when space runs low, and says what the
+  browser answered. If a save fails, for example because the browser is out of space, the message says so and tells you to
+  export a backup and free some space; what is on screen and what was saved before stay as they were.
 - A new version is announced with a quiet notice and a Reload button; the page never reloads by itself.
 
 **What this is not**
@@ -118,11 +121,17 @@ Run the two sides in separate terminals instead: `npm run dev --workspace=server
 `npm run dev --workspace=client`.
 
 ### Environment variables
-Neither variable is required to run the defaults shown above.
+None of these is required to run the defaults shown above.
 
 | Variable | Used by | Default | Purpose |
 |---|---|---|---|
 | `PORT` | server | `4004` | Port the Express gateway listens on. |
+| `LOG_LEVEL` | server | `info` (`silent` under test) | Log level for the JSON logs on stdout. |
+| `TRUST_PROXY` | server | off | Number of proxy hops to trust for the client address, for example `1` behind one load balancer. Never `true`. Rate limits use this address. |
+| `CORS_ORIGINS` | server | none | Comma-separated exact origins that may call the API from a browser on another site. Unset means no CORS headers at all. `*` and `null` are refused. |
+| `RATE_LIMIT_BURST_PER_MINUTE` | server | `10` | Burst tests allowed per client per minute. |
+| `RATE_LIMIT_CHAOS_PER_MINUTE` | server | `30` | Chaos profile changes allowed per client per minute. |
+| `SHUTDOWN_TIMEOUT_MS` | server | `10000` | How long a shutdown waits for requests in flight before it cuts them. |
 | `VITE_API_TARGET` | client (dev only) | `http://localhost:4004` | Where the Vite dev server proxies `/api` requests, for when the server runs on a different port. |
 
 ## Scripts
@@ -198,7 +207,10 @@ circuitshield/
     src/local/            Incident file reader, worker, workspace storage, exports, offline notice
     src/services/         api.ts (real), demoApi.ts (browser), index.ts (the switch)
   server/                 Express API
-    src/app.ts            Express app: CORS, JSON body parsing, API mount, static client build
+    src/app.ts            Express app: security headers, request ids and logs, JSON body limit, API mount, static client build
+    src/config.ts         Settings read from the environment
+    src/problem.ts        application/problem+json responses and the one error handler
+    src/shutdown.ts       Drains connections and exits on SIGTERM and SIGINT
     src/controllers/      Request validation and response shaping
     src/routes/           Route table
   shared/                 Circuit breaker, bulkhead and service logic used by both server and client
@@ -208,7 +220,9 @@ circuitshield/
 
 ## API reference
 
-All routes are mounted under `/api`. Errors are always `{ "success": false, "error": "..." }`; successful
+All routes are mounted under `/api`. Errors are problem documents (`Content-Type: application/problem+json`,
+[RFC 9457](https://www.rfc-editor.org/rfc/rfc9457.html)) with `type`, `title`, `status`, `detail` and `instance`
+(`urn:request:<id>`), and they still carry `{ "success": false, "error": "..." }` as before. Successful
 responses are `{ "success": true, "data": ... }` (reset and trip also include a `message`), except
 `/api/health`, which has no wrapper. Checked against `server/src/routes/api.routes.ts` and
 `server/src/controllers/circuit.controller.ts`.
@@ -218,13 +232,35 @@ responses are `{ "success": true, "data": ... }` (reset and trip also include a 
 | GET | `/api/health` | - | `{ status, service, circuitsCount, openCircuits }` | - |
 | GET | `/api/stats` | - | `GlobalStats` | 500 |
 | GET | `/api/circuits` | - | `CircuitBreakerInfo[]` | 500 |
-| GET | `/api/circuits/:id` | - | `CircuitBreakerInfo` | 404, 500 |
+| GET | `/api/circuits/:id` | - | `CircuitBreakerInfo` | 400 bad id, 404, 500 |
+| GET | `/api/circuits/:id/config` | - | `CircuitConfig`, with a strong `ETag` | 400, 404, 500 |
 | POST | `/api/circuits/:id/execute` | `{ payload? }` | `ExecutionResult` | 404, 500 |
 | POST | `/api/circuits/:id/reset` | - | `CircuitBreakerInfo` | 404, 500 |
 | POST | `/api/circuits/:id/trip` | - | `CircuitBreakerInfo` | 404, 500 |
-| POST | `/api/circuits/:id/config` | `Partial<CircuitConfig>` | `CircuitBreakerInfo` | 400 invalid or inconsistent field, 404, 500 |
-| POST | `/api/circuits/:id/burst-test` | `{ concurrency?, latencyMs?, errorRatePercent? }` | `BurstTestResult` | 400 invalid `concurrency`, 404, 500 |
-| POST | `/api/services/:id/chaos` | `{ latencyMs?, errorRatePercent? }` | `DownstreamServiceConfig` | 400 invalid field, 500 |
+| POST | `/api/circuits/:id/config` | `Partial<CircuitConfig>` | `CircuitBreakerInfo`, with the new `ETag` | 400 invalid, inconsistent or unknown field, 404, 412 stale `If-Match`, 500 |
+| POST | `/api/circuits/:id/burst-test` | `{ concurrency?, latencyMs?, errorRatePercent? }` | `BurstTestResult` | 400 invalid `concurrency` or unknown field, 404, 429, 500 |
+| POST | `/api/services/:id/chaos` | `{ latencyMs?, errorRatePercent? }` | `DownstreamServiceConfig` | 400 invalid or unknown field, 404 unknown service, 429, 500 |
+
+Other responses: 413 for a body over 16 KB, 415 for a body that is not `application/json`, 429 with `Retry-After`
+for the burst test and chaos routes once the per-minute limit is used up. Bodies, query strings and ids are checked
+against an allowlist; a field a route does not take, or a query parameter, is refused rather than ignored. The `id`
+in a path is 1 to 64 letters, digits, dots, dashes or underscores. A 500 never carries a stack, a path or a library
+message; those go to the log with the request id.
+
+**Settings and `If-Match`.** `GET /api/circuits/:id/config` returns the settings with a strong `ETag` that changes only when a
+setting changes. Send it back as `If-Match` on `POST /api/circuits/:id/config` to refuse the edit with 412 if someone else
+changed the settings in between. `If-Match` is optional; without it the edit applies as before.
+
+**Probes.** `GET /livez` answers 200 without touching anything else. `GET /readyz` answers 200 when the service responds and
+503 once a shutdown has started. `/api/health` is unchanged. On SIGTERM or SIGINT the server stops reporting ready, stops
+accepting connections, closes idle keep-alive connections, waits for requests in flight and exits, or exits with code 1
+after `SHUTDOWN_TIMEOUT_MS`.
+
+**Logs and headers.** Logs are JSON lines on stdout (pino) with a request id; a valid `X-Request-Id` from the caller is
+used and echoed, otherwise one is generated. Authorization headers, cookies, passwords, tokens and secrets are redacted.
+Responses carry HSTS, `nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, a `Permissions-Policy` that denies
+camera, microphone and geolocation, `Cross-Origin-Opener-Policy: same-origin` and the same Content-Security-Policy as the
+Pages build; API responses are `Cache-Control: no-store` and there is no `X-Powered-By`.
 
 Shapes (`CircuitBreakerInfo`, `CircuitConfig`, `ExecutionResult`, `BurstTestResult`, `GlobalStats`,
 `DownstreamServiceConfig`) are defined in `shared/types.ts`.
@@ -236,7 +272,9 @@ Shapes (`CircuitBreakerInfo`, `CircuitConfig`, `ExecutionResult`, `BurstTestResu
   concurrency limits, FIFO queueing and wait timeouts, and that a config update to the bulkhead is actually
   applied to the live instance.
 - **API** (`server/test`, via `supertest`): the happy path for every route, input validation (400s), the 404
-  path for an unknown circuit id, and the static client build path convention Docker depends on.
+  path for an unknown circuit id, the static client build path convention Docker depends on, and the hardening:
+  headers, body limit and content type, problem documents, a generic 500, allowlist validation, rate limits,
+  `ETag` with `If-Match`, probes, request ids and redaction in logs, graceful shutdown, and the Dockerfile.
 - **Client** (`client/src/test`, React Testing Library): console rendering and polling, accessible labels on
   every chaos simulator control, and that a failed action shows an inline error instead of a native `alert()`.
 - **Demo adapter** (`client/src/test/demoApi.test.ts`): the seeded circuits, executing a call, the not-found
@@ -260,7 +298,8 @@ Run everything with `npm test` (or `npm run test:server` / `npm run test:client`
 ```bash
 docker compose up --build
 ```
-Serves the built client and API together at **http://localhost:4004**. The image runs `node` from `server/`
+Serves the built client and API together at **http://localhost:4004**. The image runs as the unprivileged `node` user,
+installs production dependencies only and has a health check on `/livez`. It runs `node` from `server/`
 so the static client build resolves the same way `npm start` does locally (see `server/src/app.ts`'s
 `resolveClientDistPath`). Docker was not available while preparing this repository, so the image is only
 verified by the `docker` job in CI (`docker build`); if `docker compose up` does not work for you, please open
@@ -279,8 +318,9 @@ The deploy step is skipped while the repository is private and starts working on
   real payment processor, warehouse system or fraud engine.
 - The bulkhead's waiting-queue depth is capped at three times `bulkheadMaxConcurrent`, a fixed multiplier
   rather than a value exposed in `CircuitConfig` (see ADR-003).
-- There is no authentication on the API, and CORS is wide open. Anyone who can reach it can execute calls,
-  force-trip circuits, or change thresholds. Do not expose this server to the public internet as-is.
+- There is no authentication on the API. CORS is off unless you list origins in `CORS_ORIGINS`. Anyone who can reach
+  it can execute calls, force-trip circuits, or change thresholds, within the rate limits. Do not expose this server
+  to the public internet as-is.
 - On the GitHub Pages build, sample data is kept in memory for the current page load only; reloading starts a
   fresh scenario the same way restarting the server would. Your workspace is the exception: it is saved in the
   browser (IndexedDB) and survives a reload.

@@ -4,6 +4,39 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [1.2.0] - 2026-12-18
+
+### Added
+- `GET /livez` (answers without touching anything else) and `GET /readyz` (503 once a shutdown has started). `/api/health` is unchanged.
+- `GET /api/circuits/:id/config` returns a circuit's settings with a strong `ETag`. `POST /api/circuits/:id/config` answers with the new `ETag` and honours an optional `If-Match`: a stale value gets 412 and changes nothing. Without `If-Match` the edit applies as before.
+- Rate limits on the burst test and chaos routes (10 and 30 per client per minute by default, `RATE_LIMIT_BURST_PER_MINUTE` and `RATE_LIMIT_CHAOS_PER_MINUTE`). Over the limit the answer is 429 with `Retry-After`.
+- A graceful shutdown on SIGTERM and SIGINT: stop reporting ready, stop accepting connections, close idle keep-alive connections, wait for requests in flight, exit; after `SHUTDOWN_TIMEOUT_MS` (10 seconds) the rest are cut and the exit code is 1.
+- JSON logs on stdout (pino) with a request id on every line. A valid `X-Request-Id` from the caller is used and echoed; otherwise one is generated. Authorization headers, cookies, passwords, tokens and secrets are redacted. `LOG_LEVEL` sets the level.
+- `TRUST_PROXY` (a hop count, off by default) and `CORS_ORIGINS` (a list of exact origins, none by default). A bad value stops the server at start with a message that names it.
+- After the first save the workspace asks the browser once to keep its data when space runs low, and the workspace bar says what the browser answered.
+
+### Changed
+- Errors are application/problem+json documents with `type`, `title`, `status`, `detail` and `instance`. `success` and `error` are still in the body.
+- JSON bodies are limited to 16 KB (413) and must be sent as `application/json` (415). A malformed body is a 400 with a plain message.
+- Every route checks ids, query strings and bodies against an allowlist. A field a route does not take, any query parameter and an id that is not 1 to 64 letters, digits, dots, dashes or underscores are refused with 400. A chaos change for a service the gateway does not run is a 404 instead of being stored.
+- CORS is off unless `CORS_ORIGINS` lists origins. Before, every origin was allowed.
+- The container runs as the unprivileged `node` user, installs production dependencies only and has a health check on `/livez`. The CI container check also calls `/livez` and `/readyz` and looks for the Content-Security-Policy header.
+- The Content-Security-Policy lives in one file shared by the Pages build and the server.
+- Failure messages in the console now carry the explanation the server gives, such as which field is out of range or how long to wait.
+- The add circuit form lists what went wrong in a summary that takes focus and links to the field, and keeps what was typed.
+
+### Fixed
+- The burst test sent its latency and error rate under names the server did not read, so the values on the chaos panel were ignored when the console ran against the server. They are sent as documented now.
+- A save that fails because browser storage is full, or for any other reason, now says so, tells you to export a backup and free some space, and leaves what is on screen and what was saved before as it was.
+- Focus no longer falls back to the page after removing a circuit, removing set B or clearing the workspace; it moves to the next circuit, the compare button or the data source control.
+
+### Security
+- Responses carry HSTS, `nosniff`, a strict `Referrer-Policy`, a `Permissions-Policy` that denies camera, microphone and geolocation, `Cross-Origin-Opener-Policy: same-origin` and a Content-Security-Policy that matches the Pages build; `X-Powered-By` is gone and API responses are `Cache-Control: no-store`.
+- A 500 returns a generic message. The stack and the original message go to the log only.
+- Rate limits, the proxy hop count and the CORS list described above.
+
 ## [1.1.0] - 2026-11-17
 
 ### Added
@@ -18,16 +51,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A line that says the data stays in this browser, a backup reminder after changes, and a sentence that says what the tool is not.
 - `shared/breaker-core.ts`, the breaker's state machine and sliding window with its clock passed in, and a server test that drives the live breaker and the replay with the same scripted traffic and compares their decisions.
 - The chaos test lists the circuits that exist instead of a fixed three, and the circuit service can run a given list of circuits.
-
-### Fixed
-- Lowering the sliding window size on a running circuit now applies to the calls it already holds. Before, the window kept its old size until the circuit was reset.
-
-## [Unreleased]
-
-### Fixed
-- The fallback response box can scroll sideways, so it is now a labelled region that can be reached and scrolled with the keyboard.
-
-### Added
 - A test that checks every sideways-scrolling box on the main screens is a focusable, labelled region.
 - Automated accessibility checks for the breaker list, an expanded circuit row and the chaos test panel, run with axe against the WCAG 2 A and AA rules. Color contrast is checked outside the test suite.
 
@@ -44,6 +67,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Redrew the failure-rate and bulkhead gauges as flat meters on a plain track, with the value printed in mono next to the bar.
 - Resized every button, input, select and table row so no control is shorter than 44px.
 - Rewrote the UI copy in plain terms ("Send 25 requests", "Trip circuit", "Chaos and burst test") and removed the unmeasured "(<1ms)" claim on the fast-failed stat.
+
+### Fixed
+- Lowering the sliding window size on a running circuit now applies to the calls it already holds. Before, the window kept its old size until the circuit was reset.
+- The fallback response box can scroll sideways, so it is now a labelled region that can be reached and scrolled with the keyboard.
 
 ## [1.0.0] - 2026-09-15
 
