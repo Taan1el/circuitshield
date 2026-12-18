@@ -3,8 +3,9 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import type { Plugin, Rollup } from 'vite';
+import { APP_CSP } from '../shared/csp.js';
 
-export const LOCAL_CSP = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'none'";
+export const LOCAL_CSP = APP_CSP;
 
 interface LocalBuildOptions {
   base: string;
