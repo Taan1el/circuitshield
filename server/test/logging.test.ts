@@ -52,3 +52,14 @@ describe('structured logs', () => {
     expect(refused?.problem).toMatch(/Unknown field 'extra'/);
   });
 });
+
+describe('probe logging', () => {
+  it('leaves the liveness and readiness probes out of the request log', async () => {
+    const { logger, records } = capture();
+    const { app } = createApp(new CircuitService(), { logger });
+    await request(app).get('/livez');
+    await request(app).get('/readyz');
+    await request(app).get('/api/health');
+    expect(records().filter((entry) => entry.req).map((entry) => entry.req.url)).toEqual(['/api/health']);
+  });
+});

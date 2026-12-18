@@ -42,6 +42,8 @@ export function createApp(circuitService?: CircuitService, options: AppOptions =
   app.use(requestId());
   app.use(pinoHttp({
     logger,
+    // Probes run every few seconds; their results show in the status code, not the log.
+    autoLogging: { ignore: (req) => req.url === '/livez' || req.url === '/readyz' },
     genReqId: (req) => (req as express.Request).id,
     customLogLevel: (_req, res, error) => (error || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info'),
     customProps: (_req, res) => (res.locals?.problem ? { problem: res.locals.problem } : {}),
